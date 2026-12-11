@@ -1598,6 +1598,10 @@ ggml_tensor * llama_model_loader::create_packed_carrier(
             break;
         }
     }
+    if (!plain_buft && buft_dev) {
+        buft = ggml_backend_dev_buffer_type(buft_dev);
+        plain_buft = buft != nullptr;
+    }
     if (!plain_buft) {
         throw std::runtime_error(format(
             "expert carrier '%s': mapping an LES model in place is not supported with buffer type %s "
@@ -1903,6 +1907,9 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (!check_tensors) {
+                    mapping->unmap_fragment(weight->offs, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);

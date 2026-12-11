@@ -1117,6 +1117,12 @@ struct llama_moe_slot_runtime::impl {
     /// 而窗口只有 bank/40 个 slot，根本装不下。所以 prefill 必须保持「整块 bank + 逐层清空」，
     /// decode 才切窗口 —— 两者是天然分离的阶段，在 `process()` 里按 `n_tokens == 1` 切换。
     void resolve_decode_window() {
+        {
+            const char * rows_env = std::getenv("LLAMA_MOE_WINDOW_MAX_ROWS");
+            if (rows_env && *rows_env) {
+                window_max_rows = std::max(1, atoi(rows_env));
+            }
+        }
         const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
         if (!s || !*s) {
             moe_log("decode-cache: off（设 LLAMA_MOE_DECODE_WINDOW 开启，留空=按 bank 自动取最大）");
@@ -1396,6 +1402,13 @@ struct llama_moe_slot_runtime::impl {
             }
         }
 #endif
+#elif defined(__linux__)
+        if (on) {
+            std::lock_guard<std::mutex> lock(fd_mutex);
+            for (const auto & kv : fds) {
+                posix_fadvise(kv.second, 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
 #else
         // 平台没有 F_NOCACHE，拨开关无意义，但仍要走完下面的日志逻辑。
         (void) on;
@@ -1422,6 +1435,10 @@ struct llama_moe_slot_runtime::impl {
 #ifdef F_NOCACHE
         if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
             moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
+        }
+#elif defined(__linux__)
+        if (experts_nocache_desired()) {
+            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
         }
 #endif
 #endif
@@ -1481,6 +1498,13 @@ struct llama_moe_slot_runtime::impl {
             }
             done += (size_t) result;
         }
+#if defined(__linux__)
+        if (experts_nocache_desired()) {
+            const off_t pg_beg = (off_t) (offset & ~4095ULL);
+            const off_t pg_end = (off_t) ((offset + total + 4095ULL) & ~4095ULL);
+            posix_fadvise(fd, pg_beg, pg_end - pg_beg, POSIX_FADV_DONTNEED);
+        }
+#endif
     }
 
     // Reads the packed gate|up|down span (one contiguous run in the experts) with a single preadv,
@@ -1605,6 +1629,23 @@ struct llama_moe_slot_runtime::impl {
                 (size_t) token * tensor->nb[1],
                 row_bytes);
         }
+    }
+
+    void read_i32_ids_rank_major(const ggml_tensor * tensor, std::vector<int32_t> & ids) const {
+        read_i32_ids(tensor, ids);
+        const int64_t n_ids = tensor->ne[0];
+        const int64_t n_tokens = tensor->ne[1];
+        if (n_tokens <= 1 || n_ids <= 1) {
+            return;
+        }
+        std::vector<int32_t> reordered(ids.size());
+        size_t dst = 0;
+        for (int64_t r = 0; r < n_ids; ++r) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                reordered[dst++] = ids[(size_t) (t * n_ids + r)];
+            }
+        }
+        ids.swap(reordered);
     }
 
     void write_i32_ids(ggml_tensor * tensor, const std::vector<int32_t> & ids) const {
@@ -2387,8 +2428,7 @@ void llama_moe_slot_runtime::map_custom_lookahead_only(
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
     auto * p = data->runtime->pimpl.get();
     const int target = data->layer;   // userdata of the *target* layer
-    const int n = (int) pred->ne[0];
-    memcpy(dst->data, pred->data, (size_t) n * sizeof(int32_t));
+    memcpy(dst->data, pred->data, ggml_nbytes(pred));
     if (!p->lookahead.enabled) {
         return;
     }
@@ -2403,7 +2443,7 @@ void llama_moe_slot_runtime::map_custom_lookahead_only(
     }
     p->ensure_unparked();
     std::vector<int32_t> ids;
-    p->read_i32_ids(pred, ids);
+    p->read_i32_ids_rank_major(pred, ids);
     p->arm_lookahead(target, ids);
 }
 
@@ -2488,7 +2528,7 @@ void llama_moe_slot_runtime::process(
     // 上限由 window_max_rows 按缓存区容量夹紧（见 resolve_decode_window），
     // 「并集装不下」的风险在那里就被消掉，不会落到这里的运行期。
     const bool window_mode = pimpl->decode_window > 0 && n_tokens_ub <= pimpl->window_max_rows;
-    const bool lookahead_step = pimpl->lookahead.enabled && decode;
+    const bool lookahead_step = pimpl->lookahead.enabled && (decode || window_mode || n_tokens_ub <= pimpl->window_max_rows);
 
     // auto 模式下按阶段切 experts 的缓存策略：prefill 绕过、decode 不绕过。
     //
@@ -2589,7 +2629,7 @@ void llama_moe_slot_runtime::process(
         requested[experts[i]] = 1;
     }
 
-    if (pimpl->lookahead.enabled && !decode) {
+    if (pimpl->lookahead.enabled && !lookahead_step) {
         pimpl->lookahead.reset();
     }
     // 非窗口模式：在这里取预读结果（命中已在乒乓区，需搬到目标 slot）。
@@ -2769,7 +2809,7 @@ void llama_moe_slot_runtime::process(
 
     if (lookahead_step && lookahead_pred) {
         std::vector<int32_t> pred;
-        pimpl->read_i32_ids(lookahead_pred, pred);
+        pimpl->read_i32_ids_rank_major(lookahead_pred, pred);
         // 预测是用层 layer 的 hidden 算的（见 qwen35moe.cpp / minicpm5-moe.cpp），
         // 所以层 0 永远拿不到预测 —— 预读覆盖率的结构性上界是 39/40。
         pimpl->arm_lookahead(layer + 1, pred);

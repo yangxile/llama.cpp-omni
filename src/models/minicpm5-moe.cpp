@@ -359,7 +359,7 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
     // `_prev` state is only read by the trained head; keep it for every ubatch (prefill
     // included) so the first decode step already has the last prefill token.
     const bool keep_prev   = lookahead && trained && !cparams.warmup;
-    const bool predict     = lookahead && ubatch.n_tokens == 1;
+    const bool predict     = lookahead && (ubatch.n_tokens == 1 || moe_decode_phase || (moe_slots && (int) ubatch.n_tokens <= moe_slots->window_max_rows()));
 
     // current_prev: the previous token's ffn_norm per block. Two banks, one per ubatch parity:
     // each ubatch reads the bank the previous ubatch wrote and writes the other, so no row is

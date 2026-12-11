@@ -445,10 +445,11 @@ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    int fd = -1;
 
     impl(struct llama_file * file, size_t prefetch, bool numa) {
         size = file->size();
-        int fd = file->file_id();
+        fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
         // `prefetch` 是**长度**，不是开关：(size_t) -1 = 整个文件，0 = 不预读。
@@ -513,9 +514,15 @@ struct llama_mmap::impl {
 
         void * next_page_start = (uint8_t *) addr + first;
 
+        (void) posix_madvise(next_page_start, len, POSIX_MADV_DONTNEED);
         if (munmap(next_page_start, len)) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
+#if defined(__linux__)
+        if (fd >= 0) {
+            (void) posix_fadvise(fd, (off_t) first, (off_t) len, POSIX_FADV_DONTNEED);
+        }
+#endif
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
