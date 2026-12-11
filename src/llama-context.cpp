@@ -1197,8 +1197,8 @@ void llama_context::set_moe_lookahead_prefetch_depth(int32_t depth) {
     if (depth < 0) {
         depth = 0;
     }
-    if (depth > 16) {
-        depth = 16;
+    if (depth > 64) {
+        depth = 64;
     }
     if (moe_slots->lookahead_prefetch_depth() == depth) {
         return;

@@ -2358,6 +2358,9 @@ int32_t llama_model::moe_prefetch_slots() const {
         return 0;
     }
     const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
+    if (!d || !*d) {
+        d = std::getenv("LLAMA_MOE_LOOKAHEAD_DEPTH");
+    }
     int32_t k = d ? atoi(d) : 8;
     return std::max(0, std::min(k, 64));
 }

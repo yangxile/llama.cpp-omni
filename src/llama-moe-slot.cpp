@@ -33,6 +33,9 @@
 #include <fcntl.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #endif
 
 namespace {
@@ -52,6 +55,110 @@ static int les_io_threads() {
         return (v > 0 && v <= 64) ? v : kLesIoThreadsDefault;
     }();
     return n;
+}
+
+static void reset_thread_affinity_all_cores() {
+#if defined(__linux__)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    long n_procs = sysconf(_SC_NPROCESSORS_CONF);
+    if (n_procs <= 0 || n_procs > CPU_SETSIZE) {
+        n_procs = CPU_SETSIZE;
+    }
+    for (long i = 0; i < n_procs; ++i) {
+        CPU_SET((int) i, &cpuset);
+    }
+    sched_setaffinity(0, sizeof(cpuset), &cpuset);
+#endif
+}
+
+struct les_io_pool {
+    std::mutex mtx;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    std::function<void(int)> current_fn;
+    int active_workers = 0;
+    int completed_workers = 0;
+    uint64_t generation = 0;
+    bool stop = false;
+
+    ~les_io_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_start.notify_all();
+        for (auto & w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    }
+
+    void ensure_workers(int n_helpers) {
+        while ((int) workers.size() < n_helpers) {
+            const int idx = (int) workers.size() + 1;
+            workers.emplace_back([this, idx]() {
+                reset_thread_affinity_all_cores();
+                uint64_t my_gen = 0;
+                std::unique_lock<std::mutex> lk(mtx);
+                for (;;) {
+                    cv_start.wait(lk, [&]() { return stop || generation != my_gen; });
+                    if (stop) {
+                        return;
+                    }
+                    my_gen = generation;
+                    const bool active = idx <= active_workers;
+                    auto fn = current_fn;
+                    lk.unlock();
+                    if (active && fn) {
+                        fn(idx);
+                    }
+                    lk.lock();
+                    if (active) {
+                        if (++completed_workers == active_workers) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void run(int n_th, const std::function<void(int)> & fn) {
+        if (n_th <= 1) {
+            fn(0);
+            return;
+        }
+        const int n_helpers = n_th - 1;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ensure_workers(n_helpers);
+            current_fn = fn;
+            active_workers = n_helpers;
+            completed_workers = 0;
+            ++generation;
+        }
+        cv_start.notify_all();
+        fn(0);
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return completed_workers == active_workers; });
+            current_fn = nullptr;
+            active_workers = 0;
+        }
+    }
+};
+
+static les_io_pool & main_io_pool() {
+    static les_io_pool pool;
+    return pool;
+}
+
+static les_io_pool & prefetch_io_pool() {
+    static les_io_pool pool;
+    return pool;
 }
 
 // slot_to_expert 的哨兵值。
@@ -119,7 +226,7 @@ static metal_buf_fn lookup_metal_buf_fn(ggml_backend_buffer_t buf, const char * 
 // Predicted ids are preadv'd into a ping-pong tail of the shared bank after install, overlapping
 // the current layer's GPU work. Hits remap for free; misses still install on the critical path.
 struct lookahead_expert_prefetch {
-    static constexpr int32_t kMaxDepth = 16;
+    static constexpr int32_t kMaxDepth = 64;
 
     struct hit {
         int32_t expert;
@@ -197,7 +304,11 @@ struct lookahead_expert_prefetch {
         const bool explicitly_off = on && on[0] == '0';
         if (!explicitly_off) {
             want = 8;
-            if (const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
+            const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
+            if (!d || !*d) {
+                d = std::getenv("LLAMA_MOE_LOOKAHEAD_DEPTH");
+            }
+            if (d) {
                 const int v = atoi(d);
                 if (v >= 0 && v <= kMaxDepth) {
                     want = v;
@@ -317,34 +428,12 @@ struct lookahead_expert_prefetch {
         std::unique_lock<std::mutex> lk(mtx);
 
         if (window_mode) {
-            // 窗口模式：worker 与缓存**共用同一片 slot**，但**不需要等它**。
-            //
-            // 为什么可以不等（这是「缓存 + 预读结合」的关键）：
-            //   1. worker 认领 slot 时标 `kSlotPending`，主路径分配/淘汰都跳过它 ——
-            //      既不会覆盖 worker 正在写的位置，也不会把半成品当成有效条目；
-            //   2. 主路径要的专家如果 worker 已经**发布**完成，`expert_to_slot` 里就有，
-            //      自然算命中；没发布就按未命中自己读（最多重复读一次，代价有界）；
-            //   3. worker 读盘时**不持锁**（见 install_prefetch_into_window），
-            //      所以不会把主线程挡在 mutex 上。
-            //
-            // 以前这里无条件等整批 K 个读完，实测每 token 白等 43ms ——
-            // 那才是「缓存与预读互斥」的真正原因，不是两者本质冲突。
             arm_layer = -1;
             arm_n = 0;
             return;
         }
 
-        // 乒乓模式：worker 写尾部专用区 [slot_floor, n_slots)，主路径只用
-        // [0, slot_floor)（见 process() 里 alloc_hi = slot_floor），两者**不重叠**，
-        // 所以不需要等 worker。
-        //
-        // 以前这里无条件 cv_done.wait()，等的是**整批 K 个专家**（含主路径根本
-        // 不需要的那些）。实测代价很大：K=8 时每 token 白等 54.6ms、K=16 时 259ms
-        // —— 比整步还长，直接把预读的收益吃光。
-        // 现在改成：**只接受已经完成、且正是本层**的预读结果；没好的就跳过，
-        // 主路径按未命中正常读（本来也要读）。
         if (job_running) {
-            // 结果还没好。arm_layer 仍是上一次的值，下面的一致性检查会拦住它。
             return;
         }
         if (arm_layer != layer || arm_n <= 0) {
@@ -409,6 +498,7 @@ struct lookahead_expert_prefetch {
     }
 
     void worker() {
+        reset_thread_affinity_all_cores();
         for (;;) {
             int32_t layer = -1;
             int32_t bank = -1;
@@ -432,7 +522,7 @@ struct lookahead_expert_prefetch {
             const int32_t base = bank_base(bank);
             const int n_th = std::max(1, std::min(les_io_threads(), n));
             std::atomic<int> next{0};
-            auto read_one = [&]() {
+            auto read_one = [&](int) {
                 for (;;) {
                     const int k = next.fetch_add(1, std::memory_order_relaxed);
                     if (k >= n) {
@@ -454,18 +544,7 @@ struct lookahead_expert_prefetch {
                     }
                 }
             };
-            if (n_th == 1) {
-                read_one();
-            } else {
-                std::vector<std::thread> helpers;
-                helpers.reserve((size_t) n_th);
-                for (int t = 0; t < n_th; ++t) {
-                    helpers.emplace_back(read_one);
-                }
-                for (auto & h : helpers) {
-                    h.join();
-                }
-            }
+            prefetch_io_pool().run(n_th, read_one);
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 arm_layer = layer;
@@ -1002,7 +1081,7 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<int> next{0};
         std::atomic<int> n_read{0};
         std::atomic<int64_t> n_bytes{0};
-        auto read_one = [&]() {
+        auto read_one = [&](int) {
             for (;;) {
                 const int i = next.fetch_add(1, std::memory_order_relaxed);
                 if (i >= n) {
@@ -1019,18 +1098,7 @@ struct llama_moe_slot_runtime::impl {
             }
         };
         if (n > 0) {
-            if (n_th == 1) {
-                read_one();
-            } else {
-                std::vector<std::thread> th;
-                th.reserve((size_t) n_th);
-                for (int t = 0; t < n_th; ++t) {
-                    th.emplace_back(read_one);
-                }
-                for (auto & h : th) {
-                    h.join();
-                }
-            }
+            main_io_pool().run(n_th, read_one);
         }
 
         size_t n_pub = 0;
@@ -1816,6 +1884,9 @@ struct llama_moe_slot_runtime::impl {
         };
 
         t.n_th = std::max(1, std::min(les_io_threads(), n));
+        if (graph_team.team_nth > 1) {
+            t.n_th = std::min(t.n_th, graph_team.team_nth);
+        }
         const int64_t wall0 = now_ns();
         // 注意：单线程不能只调 read_one(0) —— 那只会装第一个专家，
         // 其余 N-1 个被静默跳过，slot 里留着上一层/上一个 token 的旧权重，
@@ -1830,22 +1901,16 @@ struct llama_moe_slot_runtime::impl {
             }
         } else {
             std::atomic<int> next{0};
-            std::vector<std::thread> threads;
-            threads.reserve((size_t) t.n_th);
-            for (int th = 0; th < t.n_th; ++th) {
-                threads.emplace_back([&]() {
-                    for (;;) {
-                        const int i = next.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= n) {
-                            break;
-                        }
-                        read_one(i);
+            auto wave_worker = [&](int) {
+                for (;;) {
+                    const int i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n) {
+                        break;
                     }
-                });
-            }
-            for (auto & th : threads) {
-                th.join();
-            }
+                    read_one(i);
+                }
+            };
+            graph_team.run_wave(t.n_th, wave_worker);
         }
         t.wall_ns = now_ns() - wall0;
         for (int i = 0; i < n; ++i) {
@@ -2264,6 +2329,86 @@ struct llama_moe_slot_runtime::impl {
         moe_log("park expert memory: %d metal buffer(s)", n_ok);
     }
 
+    struct graph_io_team {
+        std::atomic<uint64_t> wave_seq{0};
+        std::atomic<int>      done_count{0};
+        int                   team_nth = 1;
+        int                   active_nth = 0;
+        bool                  stop_step = false;
+        const std::function<void(int)> * fn = nullptr;
+        uint64_t              worker_seq[GGML_MAX_N_THREADS] = {0};
+
+        void begin_step(int nth) {
+            team_nth = nth;
+        }
+
+        void run_wave(int n_th, const std::function<void(int)> & wave_fn) {
+            if (n_th <= 1 || team_nth <= 1) {
+                main_io_pool().run(n_th, wave_fn);
+                return;
+            }
+            const int use_nth = std::min(n_th, team_nth);
+            fn = &wave_fn;
+            active_nth = use_nth;
+            stop_step = false;
+            done_count.store(0, std::memory_order_relaxed);
+            wave_seq.fetch_add(1, std::memory_order_release);
+            wave_fn(0);
+            const int need = team_nth - 1;
+            while (done_count.load(std::memory_order_acquire) < need) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
+        }
+
+        void end_step(int nth) {
+            if (nth <= 1) {
+                team_nth = 1;
+                return;
+            }
+            fn = nullptr;
+            active_nth = 0;
+            stop_step = true;
+            done_count.store(0, std::memory_order_relaxed);
+            wave_seq.fetch_add(1, std::memory_order_release);
+            const int need = nth - 1;
+            while (done_count.load(std::memory_order_acquire) < need) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
+            const uint64_t cur = wave_seq.load(std::memory_order_relaxed);
+            for (int i = nth; i < GGML_MAX_N_THREADS; ++i) {
+                worker_seq[i] = cur;
+            }
+            team_nth = 1;
+        }
+
+        void worker_loop(int ith) {
+            uint64_t my_seq = worker_seq[ith];
+            for (;;) {
+                uint64_t cur_seq;
+                while ((cur_seq = wave_seq.load(std::memory_order_acquire)) == my_seq) {
+#if defined(__aarch64__)
+                    __asm__ volatile("yield" ::: "memory");
+#endif
+                }
+                my_seq = cur_seq;
+                const bool stop = stop_step;
+                if (!stop && ith < active_nth && fn) {
+                    (*fn)(ith);
+                }
+                done_count.fetch_add(1, std::memory_order_acq_rel);
+                if (stop) {
+                    worker_seq[ith] = my_seq;
+                    break;
+                }
+            }
+        }
+    };
+    graph_io_team graph_team;
+
     void ensure_unparked() {
         if (!parked.load(std::memory_order_acquire)) {
             return;
@@ -2289,15 +2434,25 @@ void llama_moe_slot_runtime::map_custom(
         int ith,
         int nth,
         void * userdata) {
-    GGML_UNUSED(nth);
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    auto * p = data->runtime->pimpl.get();
     if (ith != 0) {
+        if (nth > 1) {
+            p->graph_team.worker_loop(ith);
+        }
         return;
     }
-    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
     // 这里在**图执行期间**被调用（CPU 自定义 op），所以这段耗时直接落在关键路径上。
     // 每层一次、每 token 40 次，量出来才能知道它是不是瓶颈。
     const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, src, dst);
+    p->graph_team.begin_step(nth);
+    try {
+        data->runtime->process(data->layer, src, dst);
+    } catch (...) {
+        p->graph_team.end_step(nth);
+        throw;
+    }
+    p->graph_team.end_step(nth);
     data->runtime->add_process_ns(now_ns() - t0);
 }
 
@@ -2308,13 +2463,23 @@ void llama_moe_slot_runtime::map_custom_lookahead(
         int ith,
         int nth,
         void * userdata) {
-    GGML_UNUSED(nth);
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    auto * p = data->runtime->pimpl.get();
     if (ith != 0) {
+        if (nth > 1) {
+            p->graph_team.worker_loop(ith);
+        }
         return;
     }
-    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
     const int64_t t0 = now_ns();
-    data->runtime->process(data->layer, a, dst, b);
+    p->graph_team.begin_step(nth);
+    try {
+        data->runtime->process(data->layer, a, dst, b);
+    } catch (...) {
+        p->graph_team.end_step(nth);
+        throw;
+    }
+    p->graph_team.end_step(nth);
     data->runtime->add_process_ns(now_ns() - t0);
 }
 
@@ -2481,9 +2646,9 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
     ggml_tensor * pred = pimpl->lookahead_pending;
     pimpl->lookahead_pending = nullptr;
     if (pimpl->lookahead.enabled && pred) {
-        return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
+        return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, GGML_N_TASKS_MAX, &pimpl->userdata[(size_t) layer]);
     }
-    return ggml_map_custom1(ctx, expert_ids, map_custom, 1, &pimpl->userdata[layer]);
+    return ggml_map_custom1(ctx, expert_ids, map_custom, GGML_N_TASKS_MAX, &pimpl->userdata[layer]);
 }
 
 void llama_moe_slot_runtime::process(
