@@ -2611,7 +2611,7 @@ static bool ggml_thread_apply_priority(int32_t prio) {
     return true;
 }
 
-#elif defined(__gnu_linux__)
+#elif defined(__gnu_linux__) || defined(__ANDROID__)
 // TODO: this may not work on BSD, to be verified
 
 static bool ggml_thread_apply_affinity(const bool * mask) {
@@ -3068,6 +3068,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
+#ifndef GGML_USE_OPENMP
+    if (state->ith == 0 && state->thrd != pthread_self()) {
+        state->thrd = pthread_self();
+        ggml_thread_apply_priority(tp->prio);
+        if (ggml_thread_cpumask_is_valid(state->cpumask)) {
+            ggml_thread_apply_affinity(state->cpumask);
+        }
+    }
+#endif
+
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
@@ -3278,6 +3288,20 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
                 struct ggml_cplan * cplan) {
+
+#ifdef __ANDROID__
+    struct ggml_threadpool_params tpp_android = *tpp;
+    if (!ggml_thread_cpumask_is_valid(tpp_android.cpumask)) {
+        const long n_cpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (n_cpus > 0 && tpp_android.n_threads <= n_cpus && n_cpus <= GGML_MAX_N_THREADS) {
+            for (int c = 0; c < tpp_android.n_threads; c++) {
+                tpp_android.cpumask[n_cpus - 1 - c] = true;
+            }
+            tpp_android.strict_cpu = true;
+            tpp = &tpp_android;
+        }
+    }
+#endif
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));

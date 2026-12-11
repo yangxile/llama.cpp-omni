@@ -689,6 +689,9 @@ private:
     llama_model_ptr model_dft;
     llama_context_ptr ctx_dft;
 
+    struct ggml_threadpool * threadpool       = nullptr;
+    struct ggml_threadpool * threadpool_batch = nullptr;
+
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
@@ -726,6 +729,13 @@ private:
     bool sleeping = false;
 
     void destroy() {
+        if (ctx_dft) {
+            llama_detach_threadpool(ctx_dft.get());
+        }
+        if (ctx_tgt) {
+            llama_detach_threadpool(ctx_tgt);
+        }
+
         spec.reset();
         ctx_dft.reset();
         model_dft.reset();
@@ -734,6 +744,24 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+
+        if (threadpool || threadpool_batch) {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu_dev) {
+                auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
+                auto * ggml_threadpool_free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+                if (ggml_threadpool_free_fn) {
+                    if (threadpool) {
+                        ggml_threadpool_free_fn(threadpool);
+                    }
+                    if (threadpool_batch) {
+                        ggml_threadpool_free_fn(threadpool_batch);
+                    }
+                }
+            }
+            threadpool       = nullptr;
+            threadpool_batch = nullptr;
+        }
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -997,6 +1025,41 @@ private:
 
             params_base.speculative.draft.ctx_tgt = ctx_tgt;
             params_base.speculative.draft.ctx_dft = ctx_dft.get();
+        }
+
+        {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu_dev) {
+                auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
+                auto * ggml_threadpool_new_fn = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+                if (ggml_threadpool_new_fn) {
+                    struct ggml_threadpool_params tpp_batch = ggml_threadpool_params_from_cpu_params(params_base.cpuparams_batch);
+                    struct ggml_threadpool_params tpp       = ggml_threadpool_params_from_cpu_params(params_base.cpuparams);
+
+                    if (params_base.speculative.draft.cpuparams.n_threads > tpp.n_threads) {
+                        tpp.n_threads = params_base.speculative.draft.cpuparams.n_threads;
+                    }
+                    if (params_base.speculative.draft.cpuparams_batch.n_threads > tpp_batch.n_threads) {
+                        tpp_batch.n_threads = params_base.speculative.draft.cpuparams_batch.n_threads;
+                    }
+
+                    set_process_priority(params_base.cpuparams.priority);
+
+                    if (!ggml_threadpool_params_match(&tpp, &tpp_batch)) {
+                        threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
+                        tpp.paused = true;
+                    }
+                    threadpool = ggml_threadpool_new_fn(&tpp);
+                    if (threadpool) {
+                        llama_attach_threadpool(ctx_tgt, threadpool, threadpool_batch);
+                        if (ctx_dft) {
+                            llama_attach_threadpool(ctx_dft.get(), threadpool, threadpool_batch);
+                        }
+                        SRV_INF("attached persistent CPU threadpool (n_threads = %d, n_threads_batch = %d)\n",
+                                tpp.n_threads, tpp_batch.n_threads);
+                    }
+                }
+            }
         }
 
         if (has_mmproj) {
