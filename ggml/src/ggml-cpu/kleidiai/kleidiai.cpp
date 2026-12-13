@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <map>
 #include <set>
 #include <iostream>
 #include <climits>
@@ -89,7 +90,7 @@ static size_t detect_num_smcus() {
 #if defined(__linux__) && defined(__aarch64__)
     // Linux/aarch64: Best-effort count of Streaming Mode Compute Units (SMCUs) via SMIDR_EL1 sysfs.
     size_t num_private = 0;
-    std::set<uint32_t> shared_ids;
+    std::map<uint32_t, size_t> shared_smcus;
 
     for (size_t cpu = 0;; ++cpu) {
         const std::string path =
@@ -111,26 +112,32 @@ static size_t detect_num_smcus() {
         // Build an "affinity-like" identifier for shared SMCUs.
         // Keep the original packing logic, but isolate it here.
         const uint32_t id = (uint32_t)((smidr & 0xFFFu) | ((smidr >> 20) & 0xFFFFF000u));
+        // SMIDR_EL1.NSMC[59:56]: 0-based count of SMCUs in this shared affinity group (+1 gives actual units).
+        const size_t nsmc = (size_t)(((smidr >> 56) & 0xFu) + 1u);
 
         switch (sh) {
             case 0b10: // private SMCU
                 ++num_private;
                 break;
             case 0b11: // shared SMCU
-                shared_ids.emplace(id);
+                shared_smcus[id] = std::max(shared_smcus[id], nsmc);
                 break;
             case 0b00:
                 // Ambiguous / implementation-defined. Be conservative:
                 // treat id==0 as private, otherwise as shared.
                 if (id == 0) ++num_private;
-                else shared_ids.emplace(id);
+                else shared_smcus[id] = std::max(shared_smcus[id], nsmc);
                 break;
             default:
                 break;
         }
     }
 
-    return num_private + shared_ids.size();
+    size_t num_shared = 0;
+    for (const auto & kv : shared_smcus) {
+        num_shared += kv.second;
+    }
+    return num_private + num_shared;
 
 #elif defined(__APPLE__) && defined(__aarch64__)
     // table for known M4 variants. Users can override via GGML_KLEIDIAI_SME=<n>.
