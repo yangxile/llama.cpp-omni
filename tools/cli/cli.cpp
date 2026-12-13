@@ -14,8 +14,36 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <mutex>
+#include <queue>
+#include <condition_variable>
+#include <sstream>
 #include <thread>
 #include <signal.h>
+#include <unistd.h>
+
+static double get_process_rss_mib() {
+#if defined(__linux__)
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+            std::istringstream iss(line.substr(6));
+            long kb = 0;
+            iss >> kb;
+            return (double) kb / 1024.0;
+        }
+    }
+#endif
+    return 0.0;
+}
+
+static std::mutex g_stdio_json_mtx;
+static void emit_stdio_json(const json & j) {
+    std::lock_guard<std::mutex> lk(g_stdio_json_mtx);
+    std::cout << "@@JSON@@" << j.dump(-1, ' ', false, json::error_handler_t::replace) << "\n" << std::flush;
+}
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -199,7 +227,7 @@ struct cli_context {
         }
     }
 
-    common_chat_params format_chat() {
+    common_chat_params format_chat_ex(int enable_thinking_override = -1) {
         auto meta = ctx_server.get_meta();
         auto & chat_params = meta.chat_params;
 
@@ -216,10 +244,123 @@ struct cli_context {
         inputs.add_generation_prompt = true;
         inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
         inputs.force_pure_content    = chat_params.force_pure_content;
-        inputs.enable_thinking       = chat_params.enable_thinking ? common_chat_templates_support_enable_thinking(chat_params.tmpls.get()) : false;
+        bool want_thinking = (enable_thinking_override >= 0) ? (enable_thinking_override != 0) : chat_params.enable_thinking;
+        bool tmpl_supports_thinking = common_chat_templates_support_enable_thinking(chat_params.tmpls.get());
+        inputs.enable_thinking       = want_thinking ? tmpl_supports_thinking : false;
+        inputs.chat_template_kwargs  = chat_params.chat_template_kwargs;
+        if (enable_thinking_override >= 0) {
+            inputs.chat_template_kwargs["enable_thinking"] = want_thinking ? "true" : "false";
+        }
 
         // Apply chat template to the list of messages
         return common_chat_templates_apply(chat_params.tmpls.get(), inputs);
+    }
+
+    common_chat_params format_chat() {
+        return format_chat_ex(-1);
+    }
+
+    std::string generate_completion_stdio_json(
+            const std::string & turn_id,
+            int enable_thinking_override,
+            int n_predict_override,
+            result_timings & out_timings,
+            std::string & out_thinking) {
+        server_response_reader rd = ctx_server.get_response_reader();
+        auto chat_params = format_chat_ex(enable_thinking_override);
+        {
+            server_task task = server_task(SERVER_TASK_TYPE_COMPLETION);
+            task.id         = rd.get_new_id();
+            task.index      = 0;
+            task.params     = defaults;
+            task.params.cache_prompt = false;
+            if (n_predict_override > 0) {
+                task.params.n_predict = n_predict_override;
+            }
+            task.cli_prompt = chat_params.prompt;
+            task.cli_files  = input_files;
+            task.cli        = true;
+
+            task.params.chat_parser_params = common_chat_parser_params(chat_params);
+            task.params.chat_parser_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+            if (!chat_params.parser.empty()) {
+                task.params.chat_parser_params.parser.load(chat_params.parser);
+            }
+
+            if (!chat_params.thinking_end_tag.empty()) {
+                const llama_vocab * vocab = llama_model_get_vocab(
+                    llama_get_model(ctx_server.get_llama_context()));
+                auto & meta_chat = ctx_server.get_meta().chat_params;
+                bool tmpl_supports_thinking = common_chat_templates_support_enable_thinking(meta_chat.tmpls.get());
+
+                task.params.sampling.reasoning_budget_tokens =
+                    (enable_thinking_override == 0 && !tmpl_supports_thinking) ? 0 : defaults.sampling.reasoning_budget_tokens;
+                task.params.sampling.generation_prompt = chat_params.generation_prompt;
+
+                if (!chat_params.thinking_start_tag.empty()) {
+                    task.params.sampling.reasoning_budget_start =
+                        common_tokenize(vocab, chat_params.thinking_start_tag, false, true);
+                }
+                task.params.sampling.reasoning_budget_end =
+                    common_tokenize(vocab, chat_params.thinking_end_tag, false, true);
+                task.params.sampling.reasoning_budget_forced =
+                    common_tokenize(vocab, defaults.sampling.reasoning_budget_message + chat_params.thinking_end_tag, false, true);
+            }
+
+            rd.post_task({std::move(task)});
+        }
+
+        server_task_result_ptr result = rd.next(should_stop);
+        std::string curr_content;
+        out_thinking.clear();
+
+        while (result) {
+            if (should_stop()) {
+                break;
+            }
+            if (result->is_error()) {
+                json err_data = result->to_json();
+                emit_stdio_json({
+                    {"event", "error"},
+                    {"turn_id", turn_id},
+                    {"message", err_data.value("message", err_data.dump())}
+                });
+                return curr_content;
+            }
+            auto res_partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get());
+            if (res_partial) {
+                out_timings = std::move(res_partial->timings);
+                for (const auto & diff : res_partial->oaicompat_msg_diffs) {
+                    if (!diff.content_delta.empty() || !diff.reasoning_content_delta.empty()) {
+                        curr_content += diff.content_delta;
+                        out_thinking += diff.reasoning_content_delta;
+                        if (turn_id != "__warmup__") {
+                            emit_stdio_json({
+                                {"event", "delta"},
+                                {"turn_id", turn_id},
+                                {"content_delta", diff.content_delta},
+                                {"thinking_delta", diff.reasoning_content_delta},
+                                {"prompt_n", out_timings.prompt_n},
+                                {"ttft_ms", out_timings.prompt_ms},
+                                {"prefill_tps", out_timings.prompt_per_second},
+                                {"predicted_n", out_timings.predicted_n},
+                                {"decode_tps", out_timings.predicted_per_second},
+                                {"draft_n", out_timings.draft_n},
+                                {"draft_accepted", out_timings.draft_n_accepted}
+                            });
+                        }
+                    }
+                }
+            }
+            auto res_final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+            if (res_final) {
+                out_timings = std::move(res_final->timings);
+                break;
+            }
+            result = rd.next(should_stop);
+        }
+        g_is_interrupted.store(false);
+        return curr_content;
     }
 };
 
@@ -368,12 +509,17 @@ int llama_cli(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-    // TODO: avoid using atexit() here by making `console` a singleton
-    console::init(params.simple_io, params.use_color);
-    atexit([]() { console::cleanup(); });
+    const char * env_stdio_json = std::getenv("LLAMA_STDIO_JSON");
+    const bool use_stdio_json = (env_stdio_json != nullptr && env_stdio_json[0] != '\0' && env_stdio_json[0] != '0');
 
-    console::set_display(DISPLAY_TYPE_RESET);
-    console::set_completion_callback(auto_completion_callback);
+    // TODO: avoid using atexit() here by making `console` a singleton
+    if (!use_stdio_json) {
+        console::init(params.simple_io, params.use_color);
+        atexit([]() { console::cleanup(); });
+
+        console::set_display(DISPLAY_TYPE_RESET);
+        console::set_completion_callback(auto_completion_callback);
+    }
 
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
     struct sigaction sigint_action;
@@ -389,16 +535,34 @@ int llama_cli(int argc, char ** argv) {
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
 
-    console::log("\nLoading model... "); // followed by loading animation
-    console::spinner::start();
+    if (use_stdio_json) {
+        emit_stdio_json({
+            {"event", "status"},
+            {"state", "loading"},
+            {"message", "Loading model & initializing SME2 kernels..."},
+            {"rss_mib", get_process_rss_mib()}
+        });
+    } else {
+        console::log("\nLoading model... "); // followed by loading animation
+        console::spinner::start();
+    }
     if (!ctx_cli.ctx_server.load_model(params)) {
-        console::spinner::stop();
-        console::error("\nFailed to load the model\n");
+        if (use_stdio_json) {
+            emit_stdio_json({
+                {"event", "error"},
+                {"message", "Failed to load model"}
+            });
+        } else {
+            console::spinner::stop();
+            console::error("\nFailed to load the model\n");
+        }
         return 1;
     }
 
-    console::spinner::stop();
-    console::log("\n");
+    if (!use_stdio_json) {
+        console::spinner::stop();
+        console::log("\n");
+    }
 
     std::thread inference_thread([&ctx_cli]() {
         ctx_cli.ctx_server.start_loop();
@@ -422,6 +586,144 @@ int llama_cli(int argc, char ** argv) {
         }
     };
     add_system_prompt();
+
+    if (use_stdio_json) {
+        llama_moe_park_expert_memory(ctx_cli.ctx_server.get_llama_context());
+        emit_stdio_json({
+            {"event", "ready"},
+            {"model", inf.model_name},
+            {"build", inf.build_info},
+            {"threads", params.cpuparams.n_threads},
+            {"threads_batch", params.cpuparams_batch.n_threads},
+            {"rss_mib", get_process_rss_mib()}
+        });
+
+        std::mutex q_mtx;
+        std::condition_variable q_cv;
+        std::queue<json> cmd_queue;
+        bool stdin_eof = false;
+
+        std::thread reader_thread([&]() {
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                if (line.empty()) continue;
+                try {
+                    json cmd = json::parse(line);
+                    std::string c = cmd.value("cmd", "");
+                    if (c == "stop") {
+                        g_is_interrupted.store(true);
+                        continue;
+                    }
+                    if (c == "rss") {
+                        emit_stdio_json({
+                            {"event", "rss"},
+                            {"rss_mib", get_process_rss_mib()}
+                        });
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(q_mtx);
+                        cmd_queue.push(std::move(cmd));
+                    }
+                    q_cv.notify_one();
+                    if (c == "exit") {
+                        break;
+                    }
+                } catch (...) {
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                stdin_eof = true;
+            }
+            g_is_interrupted.store(true);
+            q_cv.notify_all();
+        });
+
+        while (true) {
+            json cmd;
+            {
+                std::unique_lock<std::mutex> lk(q_mtx);
+                q_cv.wait(lk, [&]() { return !cmd_queue.empty() || stdin_eof; });
+                if (cmd_queue.empty() && stdin_eof) {
+                    break;
+                }
+                cmd = std::move(cmd_queue.front());
+                cmd_queue.pop();
+            }
+
+            std::string c = cmd.value("cmd", "");
+            if (c == "exit") {
+                break;
+            } else if (c == "clear") {
+                ctx_cli.messages.clear();
+                add_system_prompt();
+                ctx_cli.input_files.clear();
+                llama_moe_park_expert_memory(ctx_cli.ctx_server.get_llama_context());
+                emit_stdio_json({
+                    {"event", "cleared"},
+                    {"rss_mib", get_process_rss_mib()}
+                });
+            } else if (c == "chat") {
+                std::string turn_id = cmd.value("turn_id", "0");
+                std::string user_text = cmd.value("text", "");
+                int enable_thinking = cmd.contains("enable_thinking")
+                    ? (cmd["enable_thinking"].get<bool>() ? 1 : 0)
+                    : -1;
+                int n_predict = cmd.value("n_predict", -1);
+                bool keep_history = cmd.value("keep_history", false);
+
+                if (user_text.empty()) continue;
+
+                g_is_interrupted.store(false);
+                if (!keep_history) {
+                    ctx_cli.messages.clear();
+                    add_system_prompt();
+                }
+                ctx_cli.messages.push_back({
+                    {"role", "user"},
+                    {"content", user_text}
+                });
+
+                result_timings timings;
+                std::string thinking_text;
+                std::string assistant_content = ctx_cli.generate_completion_stdio_json(
+                    turn_id, enable_thinking, n_predict, timings, thinking_text);
+
+                if (keep_history && !assistant_content.empty()) {
+                    ctx_cli.messages.push_back({
+                        {"role", "assistant"},
+                        {"content", assistant_content}
+                    });
+                }
+
+                llama_moe_park_expert_memory(ctx_cli.ctx_server.get_llama_context());
+
+                emit_stdio_json({
+                    {"event", "done"},
+                    {"turn_id", turn_id},
+                    {"content", assistant_content},
+                    {"thinking", thinking_text},
+                    {"prompt_n", timings.prompt_n},
+                    {"ttft_ms", timings.prompt_ms},
+                    {"prefill_tps", timings.prompt_per_second},
+                    {"predicted_n", timings.predicted_n},
+                    {"predicted_ms", timings.predicted_ms},
+                    {"decode_tps", timings.predicted_per_second},
+                    {"draft_n", timings.draft_n},
+                    {"draft_accepted", timings.draft_n_accepted},
+                    {"rss_mib", get_process_rss_mib()}
+                });
+            }
+        }
+
+        ctx_cli.ctx_server.terminate();
+        inference_thread.join();
+        if (reader_thread.joinable()) {
+            reader_thread.detach();
+        }
+        return 0;
+    }
 
     console::log("\n");
     console::log("%s\n", LLAMA_ASCII_LOGO);
